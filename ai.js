@@ -26,54 +26,134 @@ const pause = () => new Promise(done => {
   port2.postMessage(0);
 });
 
-async function download(url, total, onProgress) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`${url} 下载失败 (${res.status})`);
-  if (!res.body) return res.arrayBuffer();
-  const reader = res.body.getReader(), parts = [];
-  let got = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    parts.push(value);
-    got += value.length;
-    onProgress(Math.min(1, got / total));
+const wait = ms => new Promise(done => setTimeout(done, ms));
+
+/** 下载一个文件。网络断开或 15 秒没有新数据就重来，最多 12 次 */
+async function download(url, { valid = () => true, onBytes = () => {} } = {}) {
+  for (let tries = 1; ; tries++) {
+    const stop = new AbortController();
+    let got = 0, timer;
+    const alive = () => { clearTimeout(timer); timer = setTimeout(() => stop.abort(), 15000); };
+    try {
+      alive();
+      // 重试时绕过浏览器缓存，以免反复拿到损坏的内容
+      const res = await fetch(url, { signal: stop.signal, cache: tries > 1 ? 'reload' : 'default' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const parts = [];
+      if (res.body) {
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          alive();
+          parts.push(value);
+          got += value.length;
+          onBytes(value.length);
+        }
+      } else parts.push(new Uint8Array(await res.arrayBuffer()));
+      const out = new Uint8Array(await new Blob(parts).arrayBuffer());
+      if (!valid(out)) throw new Error('内容不完整');
+      return out;
+    } catch (e) {
+      onBytes(-got);
+      if (tries >= 12) throw new Error(`网络不稳定，${url.split('?')[0]} 没有下载成功`);
+      await wait(Math.min(5000, 400 * tries));
+    } finally { clearTimeout(timer); }
   }
-  const out = new Uint8Array(got);
-  let p = 0;
-  for (const x of parts) { out.set(x, p); p += x.length; }
+}
+
+/** 加载脚本，失败时重试 */
+async function script(src) {
+  for (let tries = 1; ; tries++) {
+    const el = document.createElement('script');
+    el.src = tries > 1 ? `${src}?t=${tries}` : src;
+    const ok = await new Promise(done => { el.onload = () => done(true); el.onerror = () => done(false); document.head.append(el); });
+    if (ok) return;
+    el.remove();
+    if (tries >= 8) throw new Error(`网络不稳定，${src} 没有下载成功`);
+    await wait(500 * tries);
+  }
+}
+
+/** 把下好的模型小块存在浏览器里，刷新或下次打开不必重下。浏览器不支持时什么都不存 */
+async function openStore() {
+  const ask = req => new Promise((ok, no) => { req.onsuccess = () => ok(req.result); req.onerror = req.onblocked = () => no(req.error); });
+  try {
+    const req = indexedDB.open('xiangqi', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('model');
+    const db = await ask(req), box = mode => db.transaction('model', mode).objectStore('model');
+    return {
+      get: k => ask(box('readonly').get(k)).catch(() => undefined),
+      put: (k, v) => ask(box('readwrite').put(v, k)).catch(() => {}),
+      async prune(version) {                                  // 删掉旧版模型
+        const keys = await ask(box('readonly').getAllKeys()).catch(() => []);
+        for (const k of keys) if (!k.startsWith(version)) ask(box('readwrite').delete(k)).catch(() => {});
+      },
+    };
+  } catch { return { get: async () => undefined, put: async () => {}, prune: async () => {} }; }
+}
+
+function checksum(bytes) {                                    // FNV-1a，与 export_web.py 一致
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193);
+  return h >>> 0;
+}
+
+async function downloadModel(info, onProgress) {
+  const store = await openStore(), out = new Uint8Array(info.bytes);
+  let got = 0, next = 0;
+  const onBytes = n => { got += n; onProgress(Math.min(1, got / info.bytes)); };
+  const worker = async () => {
+    while (next < info.sums.length) {
+      const i = next++, key = `${info.version}-${i}`, size = Math.min(info.chunk, info.bytes - i * info.chunk);
+      const valid = b => b.length === size && checksum(b) === info.sums[i];
+      let part = await store.get(key);
+      if (part && valid(part)) onBytes(size);
+      else {
+        part = await download(`model/${String(i).padStart(2, '0')}.bin?v=${info.version}`, { valid, onBytes });
+        store.put(key, part);
+      }
+      out.set(part, i * info.chunk);
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  store.prune(info.version);
   return out.buffer;
 }
 
-/** 若干行 base64 文本 -> 二进制（用于不便提供 .bin 文件的网站） */
-function decodeRows(rows) {
-  const parts = rows.map(r => Uint8Array.from(atob(r), c => c.charCodeAt(0)));
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+/** 还原权重：矩阵按输出通道存为 8 位整数加一个比例，偏置为 32 位小数 */
+function unpack(buf, shapes) {
   let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out.buffer;
-}
-
-function halfToFloat(buf) {
-  const h = new Uint16Array(buf), f = new Float32Array(h.length);
-  for (let i = 0; i < h.length; i++) {
-    const s = h[i] & 0x8000 ? -1 : 1, e = (h[i] >> 10) & 31, m = h[i] & 1023;
-    f[i] = e === 0 ? s * m * 2 ** -24 : s * (1 + m / 1024) * 2 ** (e - 15);
-  }
-  return f;
+  const floats = n => { const a = new Float32Array(buf.slice(at, at + 4 * n)); at += 4 * n; return a; };
+  return shapes.map(shape => {
+    const n = shape.reduce((a, b) => a * b, 1), c = shape[shape.length - 1];
+    if (shape.length === 1) return floats(n);
+    const scale = floats(c), q = new Int8Array(buf, at, n), w = new Float32Array(n);
+    at += n;
+    for (let i = 0; i < n; i++) w[i] = q[i] * scale[i % c];
+    return w;
+  });
 }
 
 class Net {
   async load(onProgress) {
-    const info = await (await fetch('model.json')).json();
-    let raw = await download(info.file, info.bytes, onProgress);
-    if (info.file.endsWith('.json')) raw = decodeRows(JSON.parse(new TextDecoder().decode(raw)));
-    const data = halfToFloat(raw);
+    const info = JSON.parse(new TextDecoder().decode(await download('model.json')));
+    const [raw] = await Promise.all([
+      downloadModel(info, onProgress),
+      script('lib/tf.min.js').then(() => script('lib/tf-backend-wasm.min.js')),
+    ]);
+    const data = unpack(raw, info.shapes);
     let best = null;
     for (const name of ['webgl', 'wasm']) {
       if (best && best.ms < 150) break;                      // 显卡已经够快，不必再试 CPU
       try {
-        if (name === 'wasm') tf.wasm.setWasmPaths('lib/');
+        if (name === 'wasm') {
+          const f = 'tfjs-backend-wasm', simd = await download(`lib/${f}-simd.wasm`);
+          tf.wasm.setWasmPaths({
+            [`${f}-simd.wasm`]: URL.createObjectURL(new Blob([simd], { type: 'application/wasm' })),
+            [`${f}.wasm`]: `lib/${f}.wasm`, [`${f}-threaded-simd.wasm`]: `lib/${f}-simd.wasm`,
+          });
+        }
         const ms = await this.start(name, info, data);
         if (ms !== null && (!best || ms < best.ms)) best = { name, ms };
       } catch (e) { console.warn(`${name} 不可用`, e); }
@@ -100,12 +180,8 @@ class Net {
   }
 
   build(info, data) {
-    let p = 0;
     this.blocks = info.blocks;
-    this.w = info.shapes.map(shape => {
-      const n = shape.reduce((a, b) => a * b, 1);
-      return tf.tensor(data.subarray(p, p += n), shape);
-    });
+    this.w = info.shapes.map((shape, i) => tf.tensor(data[i], shape));
   }
 
   async run(planes) {
@@ -131,7 +207,7 @@ export class AI {
   /** onProgress(0..1)；返回实际使用的计算方式 */
   async load(onProgress) {
     const stub = { fd_close: () => 0, fd_seek: () => 0, fd_write: () => 0 };
-    const bytes = await (await fetch('engine.wasm')).arrayBuffer();
+    const bytes = await download('engine.wasm');
     const { instance } = await WebAssembly.instantiate(bytes, { wasi_snapshot_preview1: stub });
     this.c = instance.exports;
     this.c._initialize();
