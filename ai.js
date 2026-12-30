@@ -29,8 +29,8 @@ const pause = () => new Promise(done => {
 const wait = ms => new Promise(done => setTimeout(done, ms));
 
 // 放在 GitHub Pages 上时，同一份文件也能从 jsDelivr 的几个节点取到。国内各地快慢不同，同时用，谁快谁多下
-const HOME = new URL('.', location.href).href;
-const MIRRORS = location.hostname.endsWith('.github.io')
+export const HOME = new URL('.', location.href).href;
+export const MIRRORS = location.hostname.endsWith('.github.io')
   ? ['fastly', 'gcore', 'cdn'].map(n =>
     `https://${n}.jsdelivr.net/gh/${location.hostname.split('.')[0]}/${location.pathname.split('/')[1]}@main/`)
   : [];

@@ -52,7 +52,24 @@ main{max-width:1080px;margin:0 auto;padding:16px;display:grid;gap:16px 32px;grid
     #new{background:var(--gold);color:#35090e;font-weight:600;width:100%}#new:hover{background:#ffdf85}
     #moves{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:auto 1fr 1fr;gap:2px 12px;max-height:190px;overflow-y:auto;font-variant-numeric:tabular-nums}
     #moves span{color:var(--soft)}
-    small{font-size:14px;color:var(--soft)}
+    small{font-size:14px;color:var(--soft)}small a{color:inherit}
+    #moves b{font-weight:600;color:var(--gold)}
+    #replay:not([hidden])~#moves{cursor:pointer}
+    #save.ask{background:var(--gold);color:#35090e;font-weight:600}
+    .two{display:grid;grid-template-columns:1fr 1fr}
+    #replay{display:grid;gap:12px}
+    #replay h2{margin:0;font-size:18px;font-weight:600}
+    #replay .row button{padding:0 6px}#play{flex:1.6!important;background:var(--gold);color:#35090e;font-weight:600}
+    #at{width:100%;height:32px;margin:0;accent-color:var(--gold)}
+    [hidden]{display:none!important}
+    dialog{border:0;border-radius:12px;background:var(--bg);color:var(--ink);width:min(560px,calc(100vw - 24px));max-height:min(80dvh,720px);padding:20px}
+    dialog::backdrop{background:rgba(20,3,6,.7)}
+    dialog h2{margin:0 0 12px;font-size:22px}
+    dialog p{margin:0 0 12px}
+    #list{list-style:none;margin:12px 0 0;padding:0;display:grid;gap:8px}
+    #list li{background:var(--deep);border-radius:8px;padding:12px;display:grid;gap:8px}
+    #list span{color:var(--soft);font-size:14px}
+    #list button{background:var(--bg);flex:1;padding:0 8px}
     @media(max-width:760px){h1{display:none}}
     </style>
     <h1>象棋 AI 对弈</h1>
@@ -60,27 +77,46 @@ main{max-width:1080px;margin:0 auto;padding:16px;display:grid;gap:16px 32px;grid
       <p id="status" role="status">正在加载 AI…</p>
       <div id="prog"><i></i></div>
     </div>
-    <div class="bar" role="img" aria-label="AI 估计的红方胜率"><div id="red">红方 50%</div></div>
-    <div class="row">
+    <div class="bar" data-live role="img" aria-label="AI 估计的红方胜率"><div id="red">红方 50%</div></div>
+    <div class="row two" data-live>
       <button id="undo" disabled>悔棋</button>
       <button id="hint" disabled>提示</button>
+      <button id="save" disabled>保存棋谱</button>
+      <button id="library" disabled>我的棋谱</button>
     </div>
-    <fieldset><legend>难度（随时可换）</legend><div class="seg" id="level"></div></fieldset>
-    <fieldset><legend>下一局我执</legend><div class="seg" id="side"></div></fieldset>
+    <div id="replay" hidden>
+      <h2 id="title"></h2>
+      <input type="range" id="at" min="0" value="0" aria-label="第几步">
+      <div class="row">
+        <button id="first">开头</button><button id="prev">上一步</button><button id="play">播放</button><button id="next">下一步</button><button id="last">结尾</button>
+      </div>
+      <fieldset><legend>演示速度</legend><div class="seg" id="speed"></div></fieldset>
+      <div class="row"><button id="flip">翻转棋盘</button><button id="other">换一局</button><button id="leave">退出演示</button></div>
+    </div>
+    <fieldset data-live><legend>难度（随时可换）</legend><div class="seg" id="level"></div></fieldset>
+    <fieldset data-live><legend>下一局我执</legend><div class="seg" id="side"></div></fieldset>
     <fieldset><legend>声音</legend><div class="seg" id="sound">
       <label><input type="checkbox" id="music">音乐</label>
       <label><input type="checkbox" id="effects">音效</label>
     </div></fieldset>
-    <button id="new" disabled>新开一局</button>
+    <button id="new" data-live disabled>新开一局</button>
     <div id="moves" tabindex="0" aria-label="棋谱"></div>
-    <small>AI 在你的设备上运行，棋局不会上传。</small>
+    <small>AI 在你的设备上运行，棋局不会上传。<br>音乐：古琴曲<a href="https://commons.wikimedia.org/wiki/File:Pingsha_Luoyan.ogg" target="_blank" rel="noopener">《平沙落雁》</a>，Charlie Huang 演奏，<a href="https://creativecommons.org/licenses/by/2.5/deed.zh-hans" target="_blank" rel="noopener">CC BY 2.5</a>，经降噪和压缩。</small>
   </section>
 </main>
+<dialog id="games" aria-labelledby="gamesTitle">
+  <h2 id="gamesTitle">我的棋谱</h2>
+  <p id="note" role="status"></p>
+  <div class="row"><button id="open">从文件加载</button><button id="close">关闭</button></div>
+  <ul id="list"></ul>
+  <input type="file" id="file" accept=".pgn,.txt,text/plain" hidden>
+</dialog>
 
 <script type="module">
 import { AI } from './ai.js';
 import { GLYPHS } from './glyphs.js';
 import { Sound } from './sound.js';
+import { OUTCOME, deleteGame, listGames, parseFile, plain, saveGame, toPGN, today } from './games.js';
 
 // sims 搜索次数，ms 最长思考时间，tactics 是否打开战术眼，loose 越大越随意
 const LEVELS = [
@@ -104,6 +140,8 @@ let history = [];                          // 走法编号
 let names = [];                            // 中文着法
 let ai = null, ready = false, result = 2, cells = [], legal = [];
 let selected = -1, cursor = -1, tip = null, gen = 0, task = null, thinking = false;
+let gameId = saved.gameId ?? Date.now(), savedPly = saved.savedPly ?? -1;   // 本局编号；存过的棋谱有多少步
+let replay = null;                         // 正在演示的棋谱，见“棋谱演示”
 
 /* ---------- 棋盘绘制 ---------- */
 // 引擎中红方在 0-4 行；我执红时旋转 180 度，让自己始终在下方
@@ -210,15 +248,18 @@ function describe(move, b) {
 }
 
 function drawMoves() {
+  const all = replay ? replay.names : names, now = replay ? history.length - 1 : -1;
+  const cell = i => i === now ? `<b>${all[i]}</b>` : all[i] || '';
   let h = '';
-  for (let i = 0; i < names.length; i += 2) h += `<span>${i / 2 + 1}.</span><div>${names[i]}</div><div>${names[i + 1] || ''}</div>`;
-  $('moves').innerHTML = h;
-  $('moves').scrollTop = 1e6;
+  for (let i = 0; i < all.length; i += 2) h += `<span>${i / 2 + 1}.</span><div data-i="${i + 1}">${cell(i)}</div><div data-i="${i + 2}">${cell(i + 1)}</div>`;
+  const box = $('moves'), b = (box.innerHTML = h, box.querySelector('b'));
+  box.scrollTop = !replay ? 1e6 : b ? b.offsetTop - box.offsetTop - 80 : 0;
 }
 
 /* ---------- 对局流程 ---------- */
 function store() {
-  try { localStorage.setItem(KEY, JSON.stringify({ level, wantRed, me, history, music: sound.music, effects: sound.effects })); } catch {}
+  if (replay) return;                                          // 演示时不动正在下的那盘
+  try { localStorage.setItem(KEY, JSON.stringify({ level, wantRed, me, history, music: sound.music, effects: sound.effects, gameId, savedPly })); } catch {}
 }
 function status(text, end = false) { $('status').textContent = text; $('status').className = end ? 'end' : ''; }
 /** 换引擎设置后，把已走的棋重放进去 */
@@ -228,8 +269,13 @@ const progress = p => { $('prog').firstElementChild.style.width = `${p * 100}%`;
 function refresh() {
   $('undo').disabled = !ready || !history.some((_, i) => (i % 2 === 0 ? 1 : -1) === me);
   $('hint').disabled = !ready || result !== 2 || thinking || ai.side() !== me;
-  $('new').disabled = !ready;
+  $('new').disabled = $('library').disabled = !ready;
+  const stored = savedPly === history.length;
+  $('save').disabled = !ready || !history.length || stored;
+  $('save').textContent = stored && history.length ? '已保存' : '保存棋谱';
+  $('save').className = result !== 2 && !stored ? 'ask' : '';  // 终局时提醒可以保存
   drawMarks();
+  if (replay) return showReplay();
   if (!ready || thinking) return;
   if (result !== 2) {
     const why = result === 0 ? '同一局面重复或久未吃子' : legal.length ? '对方长将判负' : ai.inCheck() ? '将死' : '困毙';
@@ -251,7 +297,7 @@ function apply(move, animate) {
     slide(Math.floor(move / 90), move % 90);
     sound.play(cells[move % 90] ? 'capture' : 'move', .12);
     if (ai.inCheck()) sound.play('check', .3);
-    if (result !== 2) sound.finish(result === 0 ? 'draw' : result === me ? 'win' : 'lose', 1.1);
+    if (result !== 2) sound.finish(result === 0 ? 'draw' : replay || result === me ? 'win' : 'lose', 1.1);
   }
   cells = ai.board();
   legal = ai.legal();
@@ -305,7 +351,7 @@ async function think() {
 }
 
 function tap(sq) {
-  if (!ready || thinking || result !== 2 || ai.side() !== me || task) return;
+  if (!ready || replay || thinking || result !== 2 || ai.side() !== me || task) return;
   const move = selected * 90 + sq;
   if (selected >= 0 && legal.includes(move)) {
     selected = -1; tip = null;
@@ -325,6 +371,7 @@ function fail(e) { console.error(e); thinking = false; status(`出错了：${e.m
 
 $('undo').onclick = act(async () => {
   await stop();
+  savedPly = -1;
   const h = [...history];
   do h.pop(); while (h.length && (h.length % 2 === 0 ? 1 : -1) !== me);
   rebuild(h);
@@ -351,6 +398,7 @@ $('hint').onclick = act(async () => {
 $('new').onclick = act(async () => {
   await stop();
   me = wantRed ? 1 : -1;
+  gameId = Date.now(); savedPly = -1;
   showOdds(0, 1);
   rebuild([]);
   think().catch(fail);
@@ -370,11 +418,168 @@ seg('level', LEVELS.map(l => l.name), level, i => {
     think().catch(fail);
   })();
 });
+seg('speed', ['慢', '中', '快'], 1, i => { speed = i; if (replay?.timer) play(true); });
 seg('side', ['红（先走）', '黑（后走）'], wantRed ? 0 : 1, i => { wantRed = i === 0; store(); });
 for (const kind of ['music', 'effects']) {
   $(kind).checked = sound[kind];
   $(kind).onchange = e => { sound.set(kind, e.target.checked); store(); if (kind === 'effects') sound.play('move'); };
 }
+
+/* ---------- 保存棋谱 ---------- */
+$('save').onclick = () => {
+  const robot = `AI（${LEVELS[level].name}）`;
+  const ok = saveGame({ id: gameId, date: today(), red: me === 1 ? '我' : robot, black: me === 1 ? robot : '我', me, result, moves: [...history] });
+  if (!ok) return status('保存失败：浏览器不允许存储，或空间已满');
+  savedPly = history.length;
+  store(); refresh();
+};
+
+const label = g => `${g.red} 对 ${g.black}`;
+function drawList(note = '') {
+  const games = listGames();
+  $('note').textContent = note || (games.length ? '棋谱存在这台设备的浏览器里。想长期保留或发给别人，请下载成文件。' : '还没有保存过棋谱。下完一局后点“保存棋谱”，或者从文件加载。');
+  $('list').replaceChildren(...games.map(g => {
+    const li = document.createElement('li'), head = document.createElement('div'), info = document.createElement('span'), row = document.createElement('div');
+    head.textContent = label(g);
+    info.textContent = `${[g.date, OUTCOME[g.result], `${g.moves.length} 步`].filter(Boolean).join('，')}`;
+    row.className = 'row';
+    const button = (text, f) => { const b = document.createElement('button'); b.textContent = text; b.onclick = () => f(b); row.append(b); };
+    button('演示', () => { $('games').close(); enter(g); });
+    button('下载', () => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([toPGN(g)], { type: 'application/x-chess-pgn' }));
+      a.download = `象棋_${g.date || '棋谱'}_${OUTCOME[g.result]}_${g.moves.length}步.pgn`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    });
+    button('删除', b => {
+      if (b.textContent === '删除') { b.textContent = '确定删除？'; setTimeout(() => { b.textContent = '删除'; }, 3000); return; }
+      deleteGame(g.id);
+      if (g.id === gameId) { savedPly = -1; store(); refresh(); }
+      drawList();
+    });
+    li.append(head, info, row);
+    return li;
+  }));
+}
+const openLibrary = note => { drawList(note); if (!$('games').open) $('games').showModal(); $('games').scrollTop = 0; };
+$('library').onclick = () => openLibrary();
+$('close').onclick = () => $('games').close();
+$('open').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  try {
+    const p = parseFile(await f.arrayBuffer());
+    act(async () => {
+      await pauseLive();
+      const { moves, bad } = readMoves(p.tokens);
+      if (!moves.length) { if (!replay.names) resumeLive(); else await go(replay.i); return openLibrary('加载失败：第 1 步就不合规则，可能不是从开局开始的棋谱'); }
+      const g = { id: Date.now(), date: p.date, red: p.red, black: p.black, me: 1, result: p.result, moves };
+      const kept = saveGame(g);
+      $('games').close();
+      start(g, bad ? `只读到第 ${moves.length} 步，后面的着法无法识别或不合规则` : kept ? '' : '浏览器空间不足，这局没有存进“我的棋谱”');
+    })();
+  } catch (err) { openLibrary(`加载失败：${err.message}`); }
+};
+
+/* ---------- 棋谱演示 ---------- */
+// replay = { live: 被暂停的对局, moves, names, i: 走到第几步, timer: 自动播放, title, note }
+const SPEEDS = [2600, 1500, 700];
+let speed = 1;
+
+/** 停下正在下的棋并记住它 */
+async function pauseLive() {
+  await stop();
+  thinking = false;
+  if (!replay) replay = { live: { me, history: [...history] } };
+  clearTimeout(replay.timer);
+  replay.timer = null;
+}
+function resumeLive() {
+  const { live } = replay;
+  clearTimeout(replay.timer);
+  replay = null;
+  me = live.me;
+  $('replay').hidden = true;
+  document.querySelectorAll('[data-live]').forEach(x => { x.hidden = false; });
+  rebuild(live.history);
+  think().catch(fail);
+}
+
+/** 把读到的着法逐步对照规则，转成走法编号 */
+function readMoves(tokens) {
+  ai.reset();
+  let b = ai.board(), r = 2;
+  const moves = [];
+  for (const t of tokens) {
+    const can = r === 2 ? ai.legal() : [];
+    const m = typeof t === 'number' ? can.find(x => x === t) : can.find(x => plain(describe(x, b)) === t);
+    if (m === undefined) return { moves, bad: true };
+    r = ai.play(m);
+    b = ai.board();
+    moves.push(m);
+  }
+  return { moves, bad: false };
+}
+
+const enter = g => act(async () => { await pauseLive(); start(g); })();
+function start(g, note = '') {
+  me = g.me;
+  Object.assign(replay, { moves: g.moves, names: [], i: 0, title: label(g), outcome: OUTCOME[g.result], note });
+  ai.reset();
+  let b = ai.board();
+  for (const m of g.moves) { replay.names.push(describe(m, b)); ai.play(m); b = ai.board(); }
+  $('replay').hidden = false;
+  document.querySelectorAll('[data-live]').forEach(x => { x.hidden = true; });
+  $('at').max = g.moves.length;
+  $('title').textContent = replay.title;
+  go(0);
+  play(true);
+}
+
+function go(i) {
+  i = Math.max(0, Math.min(replay.moves.length, i));
+  const step = i === replay.i + 1 && history.length === replay.i;
+  replay.i = i;
+  if (step) { apply(replay.moves[i - 1], true); drawMoves(); refresh(); } else rebuild(replay.moves.slice(0, i));
+}
+function play(on) {
+  clearTimeout(replay.timer);
+  replay.timer = null;
+  if (on) {
+    if (replay.i >= replay.moves.length) go(0);
+    const tick = () => {
+      go(replay.i + 1);
+      replay.timer = replay.i < replay.moves.length ? setTimeout(tick, SPEEDS[speed]) : null;
+      showReplay();
+    };
+    replay.timer = setTimeout(tick, Math.min(1000, SPEEDS[speed]));
+  }
+  showReplay();
+}
+function showReplay() {
+  if (!replay.names) return;
+  const { i, moves, timer, outcome, note } = replay;
+  $('at').value = i;
+  $('play').textContent = timer ? '暂停' : i >= moves.length ? '重新播放' : '播放';
+  $('first').disabled = $('prev').disabled = i === 0;
+  $('next').disabled = $('last').disabled = i >= moves.length;
+  if (i >= moves.length) status(note || `演示结束，${outcome}（共 ${moves.length} 步）`, !note);
+  else status(i === 0 ? `从开局开始，共 ${moves.length} 步` : `第 ${i} 步，共 ${moves.length} 步：${i % 2 ? '红' : '黑'} ${replay.names[i - 1]}`);
+}
+const jump = f => () => { play(false); go(f(replay.i)); };
+$('first').onclick = jump(() => 0);
+$('prev').onclick = jump(i => i - 1);
+$('next').onclick = jump(i => i + 1);
+$('last').onclick = jump(() => 1e9);
+$('at').oninput = e => { const i = +e.target.value; jump(() => i)(); };
+$('play').onclick = () => play(!replay.timer);
+$('flip').onclick = () => { me = -me; drawGrid(); drawPieces(); drawMarks(); };
+$('other').onclick = () => { play(false); openLibrary(); };
+$('leave').onclick = act(async () => resumeLive());
+$('moves').onclick = e => { const i = +e.target.closest('[data-i]')?.dataset.i; if (replay && i && i <= replay.moves.length) jump(() => i)(); };
 
 board.addEventListener('click', e => {
   const b = board.getBoundingClientRect();
@@ -408,6 +613,8 @@ board.addEventListener('keydown', e => {
   ai = a;
   ai.setup(LEVELS[level].tactics);
   ready = true;
+  sound.ready = true;
+  sound.tune();
   progress(0);
   rebuild(Array.isArray(saved.history) ? saved.history : []);
   await think();

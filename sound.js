@@ -1,6 +1,8 @@
-// 音乐和音效：全部现场合成，不下载音频文件。界面代码在 index.html
+// 音效现场合成；背景音乐播放 music.mp3（出处见 index.html 页脚）。界面代码在 index.html
 
-const TAU = 2 * Math.PI, MUSIC = .42;                       // MUSIC：音乐音量
+import { HOME, MIRRORS } from './ai.js';
+
+const TAU = 2 * Math.PI, MUSIC = .4;                        // MUSIC：音乐音量 0..1
 const make = (rate, sec, f) => Float32Array.from({ length: Math.round(rate * sec) }, (_, i) => f(i / rate));
 /** 若干个衰减的正弦波叠加：[频率, 音量, 衰减秒数] */
 const ring = (t, parts) => parts.reduce((s, [f, a, d]) => s + a * Math.exp(-t / d) * Math.sin(TAU * f * t), 0);
@@ -40,15 +42,7 @@ export function pluck(rate, freq, sec = 3.2) {
   return out.map(x => x / peak);
 }
 
-// 自编的五声音阶小曲。每个乐句 16 拍：[第几拍, 音]，音为简谱 1 2 3 5 6，加 10 高八度，减 10 低八度
-const PHRASES = [
-  [[0, 3], [2, 5], [3, 6], [4, 5], [8, 3], [9, 2], [10, 1], [11, 2], [12, 3]],
-  [[0, 5], [1, 6], [2, 11], [3, 6], [4, 5], [5, 3], [6, 5], [8, 2], [9, 3], [10, 5], [11, 3], [12, 2]],
-  [[0, 6], [2, 11], [3, 6], [4, 5], [5, 6], [6, 3], [8, 5], [9, 3], [10, 2], [11, 1], [12, 2], [14, 3]],
-  [[0, 3], [1, 2], [2, 1], [3, -4], [4, 1], [6, 2], [7, 3], [8, 2], [9, 1], [10, -4], [11, -5], [12, 1]],
-];
-const BASS = [[1, 5, 1, 6], [1, 5, 2, 5], [6, 3, 1, 5], [1, 6, 2, 1]];
-const STEP = { 1: 0, 2: 2, 3: 4, 5: 7, 6: 9 }, BEAT = .72;
+const STEP = { 1: 0, 2: 2, 3: 4, 5: 7, 6: 9 };
 /** 简谱音 -> 频率，1 = D4 */
 export const pitch = n => {
   const oct = n > 10 ? 1 : n < 0 ? -1 : 0;
@@ -60,17 +54,20 @@ export class Sound {
     this.music = prefs.music ?? true;
     this.effects = prefs.effects ?? true;
     this.cache = {};
+    this.ready = false;                                       // AI 加载完再下载音乐，不抢网速
     // 浏览器规定：用户点过页面之后才能出声
     const unlock = () => this.start();
     addEventListener('click', unlock);
     addEventListener('keydown', unlock);
     document.addEventListener('visibilitychange', () => {     // 切到后台时安静
-      if (!this.ctx) return;
-      if (document.hidden) this.ctx.suspend(); else this.ctx.resume();
+      if (this.ctx) document.hidden ? this.ctx.suspend() : this.ctx.resume();
+      this.tune();
     });
   }
 
   start() {
+    this.touched = true;
+    this.tune();
     if (this.ctx) { if (this.ctx.state !== 'running' && !document.hidden) this.ctx.resume(); return; }
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return;
@@ -79,19 +76,19 @@ export class Sound {
     this.fx = c.createGain();
     this.fx.gain.value = .45;
     this.fx.connect(c.destination);
-    // 音乐：直达声 + 一点回响
-    this.bus = c.createGain();
-    this.bus.gain.value = this.music ? MUSIC : 0;
-    const echo = c.createConvolver(), wet = c.createGain(), tail = c.createBuffer(2, c.sampleRate * 2, c.sampleRate);
-    for (let ch = 0; ch < 2; ch++) tail.copyToChannel(make(c.sampleRate, 2, t => noise() * Math.exp(-t / .45)), ch);
-    echo.buffer = tail;
-    wet.gain.value = .5;
-    this.bus.connect(c.destination);
-    this.bus.connect(echo).connect(wet).connect(c.destination);
-    this.at = c.currentTime + .3;
-    this.phrase = 0;
-    setInterval(() => this.compose(), 700);
-    this.compose();
+  }
+
+  /** 按当前状态播放或暂停背景音乐 */
+  tune() {
+    const on = this.music && this.touched && this.ready && !document.hidden;
+    if (on && !this.song) {
+      const from = [HOME, ...MIRRORS];                        // 一个节点下不动就换下一个
+      this.song = new Audio(`${from.shift()}music.mp3`);
+      this.song.onerror = () => { if (from.length) { this.song.src = `${from.shift()}music.mp3`; this.tune(); } };
+      this.song.loop = true;
+      this.song.volume = MUSIC;
+    }
+    if (on) this.song.play().catch(() => {}); else this.song?.pause();
   }
 
   buffer(key, render) {
@@ -111,24 +108,6 @@ export class Sound {
     src.start(Math.max(when, this.ctx.currentTime));
   }
 
-  note(n, when, volume) { this.sound(this.buffer(`n${n}`, r => pluck(r, pitch(n))), when, volume, this.bus); }
-
-  /** 快奏完时接上下一句。每遍略有不同，四句之后停一会儿 */
-  compose() {
-    if (!this.music || this.ctx.state !== 'running') return;
-    const now = this.ctx.currentTime;
-    if (this.at < now) this.at = now + .2;
-    if (this.at - now > 3) return;
-    const k = this.phrase++ % PHRASES.length, high = Math.random() < .25;
-    for (const [beat, n] of PHRASES[k]) {
-      const t = this.at + beat * BEAT + Math.random() * .025, m = high && n > 0 && n < 10 ? n + 10 : n;
-      this.note(m, t, (beat % 4 ? .6 : .8) * (high ? .7 : 1));
-      if (beat % 4 === 0 && Math.random() < .3 && n > 0 && n < 10) this.note(n + 10, t + .09, .25);
-    }
-    BASS[k].forEach((n, i) => this.note(n - 10, this.at + i * 4 * BEAT, .55));
-    this.at += (16 + (k === PHRASES.length - 1 ? 6 : 0)) * BEAT;
-  }
-
   play(name, delay = 0) {
     if (!this.effects || this.ctx?.state !== 'running') return;
     this.sound(this.buffer(name, EFFECTS[name]), this.ctx.currentTime + delay, 1, this.fx);
@@ -144,8 +123,6 @@ export class Sound {
 
   set(kind, on) {
     this[kind] = on;
-    if (kind !== 'music' || !this.ctx) return;
-    this.bus.gain.setTargetAtTime(on ? MUSIC : 0, this.ctx.currentTime, .15);
-    if (on) this.compose();
+    this.tune();
   }
 }
