@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>象棋 AI 对弈</title>
+<meta name="claude:search" content="中国象棋（xiangqi, Chinese chess）人机对弈网页。可选执红或执黑、四档难度，支持悔棋、提示、胜率显示和中文棋谱。红漆底色配木色棋盘。AI 是自己训练的神经网络，直接在打开网页的设备上运行。">
+<style>
+/* 一套固定配色：深红漆面、枫木棋盘、象牙棋子，金色只用于提示 */
+:root{--bg:#4b0f16;--deep:#35090e;--wood:#e6b672;--line:#5b3115;--ivory:#fdf3de;--ink:#fbead0;--soft:#e2b9a0;--gold:#ffd052}
+*{box-sizing:border-box;min-width:0}
+body{color-scheme:dark;margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "PingFang SC","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;overflow-x:clip}
+button{font:inherit;color:inherit;min-height:44px;border:0;border-radius:8px;background:var(--deep);padding:0 16px;cursor:pointer}
+button:hover:not(:disabled){background:#23060a}
+button:disabled{opacity:.45;cursor:default}
+:focus:not(:focus-visible){outline:0}
+:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+main{max-width:1080px;margin:0 auto;padding:16px;display:grid;gap:16px 32px;grid-template-columns:minmax(0,min(620px,calc((100dvh - 32px)*.9))) minmax(260px,1fr);justify-content:center;align-items:start}
+#board{display:block;width:100%;background:var(--wood);border-radius:10px;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+#board .ln{stroke:var(--line);stroke-width:3;fill:none}
+#board .pc{transition:transform .22s ease-out;cursor:pointer}
+#board .rim{fill:#b98546}#board .face{fill:var(--ivory)}#board .ring{fill:none;stroke-width:2.5}
+#board .r{fill:#b51a1e;stroke:none}#board .k{fill:#1b2430;stroke:none}
+#board .ring.r{fill:none;stroke:#b51a1e}#board .ring.k{fill:none;stroke:#1b2430}
+@media(max-width:760px){main{grid-template-columns:minmax(0,1fr);padding:10px;gap:12px}}
+</style>
+<main>
+  <svg id="board" viewBox="0 0 900 1000" tabindex="0" role="application" aria-label="象棋棋盘。用方向键移动光标，回车选子或落子"></svg>
+
+  <section>
+    <style>
+    section{display:grid;gap:16px}
+    h1{font-size:32px;line-height:1.1;margin:0;font-weight:600}
+    #status{margin:0;font-size:18px;min-height:1.55em}
+    #status.end{color:var(--gold);font-size:24px;font-weight:600}
+    #prog{height:4px;background:var(--deep);border-radius:2px;overflow:hidden}
+    #prog i{display:block;height:100%;width:0;background:var(--gold)}
+    .bar{display:flex;height:28px;border-radius:6px;overflow:hidden;background:#1b2430;font-size:14px;line-height:28px}
+    #red{background:#cf2b2b;width:50%;transition:width .3s;padding-left:10px;white-space:nowrap;overflow:visible}
+    .row{display:flex;gap:8px;flex-wrap:wrap}.row button{flex:1}
+    fieldset{border:0;padding:0;margin:0}legend{padding:0;font-size:14px;color:var(--soft);margin-bottom:6px}
+    .seg{display:flex;background:var(--deep);border-radius:8px;padding:3px}
+    .seg label{flex:1;text-align:center;border-radius:6px;cursor:pointer;line-height:40px}
+    .seg input{position:absolute;opacity:0;pointer-events:none}
+    .seg label:has(:checked){background:var(--ink);color:var(--deep);font-weight:600}
+    .seg label:has(:focus-visible){outline:3px solid var(--gold)}
+    #new{background:var(--gold);color:#35090e;font-weight:600;width:100%}#new:hover{background:#ffdf85}
+    #moves{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:auto 1fr 1fr;gap:2px 12px;max-height:190px;overflow-y:auto;font-variant-numeric:tabular-nums}
+    #moves span{color:var(--soft)}
+    small{font-size:14px;color:var(--soft)}
+    @media(max-width:760px){h1{display:none}}
+    </style>
+    <h1>象棋 AI 对弈</h1>
+    <div>
+      <p id="status" role="status">正在加载 AI…</p>
+      <div id="prog"><i></i></div>
+    </div>
+    <div class="bar" role="img" aria-label="AI 估计的红方胜率"><div id="red">红方 50%</div></div>
+    <div class="row">
+      <button id="undo" disabled>悔棋</button>
+      <button id="hint" disabled>提示</button>
+    </div>
+    <fieldset><legend>难度（随时可换）</legend><div class="seg" id="level"></div></fieldset>
+    <fieldset><legend>下一局我执</legend><div class="seg" id="side"></div></fieldset>
+    <button id="new" disabled>新开一局</button>
+    <div id="moves" tabindex="0" aria-label="棋谱"></div>
+    <small>AI 在你的设备上运行，棋局不会上传。</small>
+  </section>
+</main>
+
+<script src="lib/tf.min.js"></script>
+<script src="lib/tf-backend-wasm.min.js"></script>
+<script type="module">
+import { AI } from './ai.js';
+import { GLYPHS } from './glyphs.js';
+
+// sims 搜索次数，ms 最长思考时间，tactics 是否打开战术眼，loose 越大越随意
+const LEVELS = [
+  { name: '入门', sims: 16, ms: 3000, tactics: false, loose: 1 },
+  { name: '普通', sims: 60, ms: 5000, tactics: true, loose: .3 },
+  { name: '困难', sims: 240, ms: 10000, tactics: true, loose: 0 },
+  { name: '最强', sims: 800, ms: 25000, tactics: true, loose: 0 },
+];
+const RED = '车马相仕帅炮兵', BLACK = '车马象士将炮卒';
+const RED_G = '車馬相仕帥炮兵', BLACK_G = '車馬象士將砲卒';
+const $ = id => document.getElementById(id);
+const board = $('board'), KEY = 'xiangqi-ai-v1';
+
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem(KEY)) || {}; } catch {}
+let level = LEVELS[saved.level] ? saved.level : 1;
+let wantRed = saved.wantRed ?? true;       // 下一局执红
+let me = saved.me === -1 ? -1 : 1;         // 本局我方：1 红 -1 黑
+let history = [];                          // 走法编号
+let names = [];                            // 中文着法
+let ai = null, ready = false, result = 2, cells = [], legal = [];
+let selected = -1, cursor = -1, tip = null, gen = 0, task = null, thinking = false;
+
+/* ---------- 棋盘绘制 ---------- */
+// 引擎中红方在 0-4 行；我执红时旋转 180 度，让自己始终在下方
+const view = sq => me === 1 ? 89 - sq : sq;
+const xy = sq => { const v = view(sq); return [50 + v % 9 * 100, 50 + Math.floor(v / 9) * 100]; };
+
+function drawGrid() {
+  let s = '';
+  for (let r = 0; r < 10; r++) s += `M50 ${50 + r * 100}H850`;
+  for (let c = 0; c < 9; c++) s += c === 0 || c === 8 ? `M${50 + c * 100} 50V950` : `M${50 + c * 100} 50V450M${50 + c * 100} 550V950`;
+  s += 'M350 50L550 250M550 50L350 250M350 750L550 950M550 750L350 950';
+  const mark = (c, r) => {
+    const x = 50 + c * 100, y = 50 + r * 100;
+    for (const a of [-1, 1]) for (const b of [-1, 1])
+      if (x + a * 30 > 50 && x + a * 30 < 850) s += `M${x + a * 24} ${y + b * 8}h${-a * 16}M${x + a * 8} ${y + b * 24}v${-b * 16}`;
+  };
+  for (const r of [2, 7]) { mark(1, r); mark(7, r); }
+  for (const r of [3, 6]) for (let c = 0; c < 9; c += 2) mark(c, r);
+  const word = (ch, x) => `<path d="${GLYPHS[ch]}" transform="translate(${x} 500) scale(.62)" fill="#5b3115"/>`;
+  board.innerHTML = `<rect x="36" y="36" width="828" height="928" class="ln" style="stroke-width:7"/><path d="${s}" class="ln"/>
+    ${word('楚', 200)}${word('河', 300)}${word('漢', 600)}${word('界', 700)}<g id="under"></g><g id="pieces"></g><g id="over"></g>`;
+}
+
+function pieceSvg(code) {
+  const red = code > 0, ch = (red ? RED_G : BLACK_G)[Math.abs(code) - 1], c = red ? 'r' : 'k';
+  return `<circle r="46" cy="4" class="rim"/><circle r="45" class="face"/><circle r="38" class="ring ${c}"/><path d="${GLYPHS[ch]}" transform="scale(.58)" class="${c}"/>`;
+}
+
+const place = (el, sq) => { const [x, y] = xy(sq); el.style.transform = `translate(${x}px,${y}px)`; };
+
+/** 完整重画棋子 */
+function drawPieces() {
+  $('pieces').innerHTML = '';
+  cells.forEach((code, sq) => { if (code) addPiece(code, sq); });
+}
+function addPiece(code, sq) {
+  const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  g.setAttribute('class', 'pc');
+  g.innerHTML = pieceSvg(code);
+  g.dataset.sq = sq;
+  place(g, sq);
+  $('pieces').append(g);
+}
+/** 只移动一个棋子，带动画 */
+function slide(from, to) {
+  $('pieces').querySelector(`[data-sq="${to}"]`)?.remove();
+  const g = $('pieces').querySelector(`[data-sq="${from}"]`);
+  g.dataset.sq = to;
+  $('pieces').append(g);
+  requestAnimationFrame(() => place(g, to));
+}
+
+function drawMarks() {
+  let u = '', o = '';
+  const corners = (sq, color) => {
+    const [x, y] = xy(sq);
+    let d = '';
+    for (const a of [-1, 1]) for (const b of [-1, 1]) d += `M${x + a * 48} ${y + b * 28}v${b * 20}h${-a * 20}`;
+    return `<path d="${d}" fill="none" stroke="${color}" stroke-width="5"/>`;
+  };
+  const last = history.at(-1);
+  if (last !== undefined) for (const sq of [Math.floor(last / 90), last % 90]) o += corners(sq, '#fffaf0');
+  if (selected >= 0) {
+    const [x, y] = xy(selected);
+    u += `<circle cx="${x}" cy="${y}" r="54" fill="#ffd052"/>`;
+    for (const m of legal) if (Math.floor(m / 90) === selected) {
+      const [a, b] = xy(m % 90);
+      o += cells[m % 90] ? `<circle cx="${a}" cy="${b}" r="47" fill="none" stroke="#17803d" stroke-width="7"/>`
+        : `<circle cx="${a}" cy="${b}" r="13" fill="#17803d"/>`;
+    }
+  }
+  if (tip !== null) {
+    const [x1, y1] = xy(Math.floor(tip / 90)), [x2, y2] = xy(tip % 90);
+    o += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#1457c9" stroke-width="11" stroke-linecap="round" opacity=".8"/><circle cx="${x2}" cy="${y2}" r="50" fill="none" stroke="#1457c9" stroke-width="7"/>`;
+  }
+  if (result === 2 && ready && ai.inCheck()) {
+    const [x, y] = xy(cells.indexOf(ai.side() * 5));
+    o += `<circle cx="${x}" cy="${y}" r="50" fill="none" stroke="#e00d0d" stroke-width="8"/>`;
+  }
+  if (cursor >= 0) { const [x, y] = xy(cursor); o += `<rect x="${x - 50}" y="${y - 50}" width="100" height="100" rx="10" fill="none" stroke="#1457c9" stroke-width="5"/>`; }
+  $('under').innerHTML = u;
+  $('over').innerHTML = o;
+}
+
+/* ---------- 中文着法 ---------- */
+function describe(move, b) {
+  const from = Math.floor(move / 90), to = move % 90, code = b[from], red = code > 0;
+  const [r1, c1, r2, c2] = [Math.floor(from / 9), from % 9, Math.floor(to / 9), to % 9];
+  const cn = '一二三四五六七八九', num = n => red ? cn[n - 1] : String(n);
+  const file = c => num(red ? c + 1 : 9 - c);
+  const kind = Math.abs(code), name = (red ? RED : BLACK)[kind - 1];
+  const ahead = r => red ? r : 9 - r;                       // 越大越靠前
+  const same = [];
+  for (let r = 0; r < 10; r++) if (b[r * 9 + c1] === code) same.push(r);
+  same.sort((a, z) => ahead(z) - ahead(a));
+  let head = name + file(c1);
+  if (same.length > 1 && kind !== 3 && kind !== 4) {
+    const i = same.indexOf(r1);
+    head = (same.length === 2 ? '前后'[i] : same.length === 3 ? '前中后'[i] : cn[i]) + name;
+  }
+  if (r1 === r2) return head + '平' + file(c2);
+  const dir = ahead(r2) > ahead(r1) ? '进' : '退';
+  return head + dir + (c1 === c2 ? num(Math.abs(r2 - r1)) : file(c2));
+}
+
+function drawMoves() {
+  let h = '';
+  for (let i = 0; i < names.length; i += 2) h += `<span>${i / 2 + 1}.</span><div>${names[i]}</div><div>${names[i + 1] || ''}</div>`;
+  $('moves').innerHTML = h;
+  $('moves').scrollTop = 1e6;
+}
+
+/* ---------- 对局流程 ---------- */
+function store() {
+  try { localStorage.setItem(KEY, JSON.stringify({ level, wantRed, me, history })); } catch {}
+}
+function status(text, end = false) { $('status').textContent = text; $('status').className = end ? 'end' : ''; }
+/** 换引擎设置后，把已走的棋重放进去 */
+function useTactics(on) { ai.setup(on); ai.reset(); history.forEach(m => ai.play(m)); }
+const progress = p => { $('prog').firstElementChild.style.width = `${p * 100}%`; };
+
+function refresh() {
+  $('undo').disabled = !ready || !history.some((_, i) => (i % 2 === 0 ? 1 : -1) === me);
+  $('hint').disabled = !ready || result !== 2 || thinking || ai.side() !== me;
+  $('new').disabled = !ready;
+  drawMarks();
+  if (!ready || thinking) return;
+  if (result !== 2) {
+    const why = result === 0 ? '同一局面重复或久未吃子' : legal.length ? '对方长将判负' : ai.inCheck() ? '将死' : '困毙';
+    status(result === 0 ? `和棋（${why}）` : `${result === me ? '你赢了' : 'AI 赢了'}（${why}）`, true);
+  } else if (ai.side() === me) status(ai.inCheck() ? '将军！轮到你走' : `轮到你走（${me === 1 ? '红' : '黑'}方）`);
+}
+
+function showOdds(q, side) {                                  // q：side 一方视角的价值 -1..1
+  const p = Math.round(50 + 50 * q * side);
+  $('red').style.width = `${Math.max(0, Math.min(100, p))}%`;
+  $('red').textContent = `红方 ${p}%`;
+}
+
+function apply(move, animate) {
+  names.push(describe(move, cells));
+  history.push(move);
+  result = ai.play(move);
+  if (animate) slide(Math.floor(move / 90), move % 90);
+  cells = ai.board();
+  legal = ai.legal();
+}
+
+/** 按 moves 重建整个对局 */
+function rebuild(moves) {
+  ai.reset();
+  history = []; names = []; result = 2; selected = -1; tip = null;
+  cells = ai.board(); legal = ai.legal();
+  for (const m of moves) {
+    if (result !== 2 || !legal.includes(m)) break;
+    apply(m, false);
+  }
+  drawGrid(); drawPieces(); drawMoves(); store(); refresh();
+}
+
+/** 中止正在进行的搜索，并等它真正结束 */
+async function stop() { gen++; if (task) await task; }
+
+function run(visits, ms) {
+  const id = gen;
+  const p = ai.search(visits, ms, () => gen !== id, progress);
+  task = p.then(() => {}, () => {}).then(() => { task = null; });
+  return p;
+}
+
+function choose({ moves, counts }, loose) {
+  const best = Math.max(...counts);
+  // 开局几步略带变化，免得每盘都一样
+  const t = Math.max(loose, history.length < 8 ? .4 : 0);
+  if (!t) return moves[counts.indexOf(best)];
+  const w = counts.map(c => (c / best) ** (1 / t));
+  let x = Math.random() * w.reduce((a, b) => a + b, 0);
+  return moves[Math.max(0, w.findIndex(v => (x -= v) < 0))];
+}
+
+async function think() {
+  if (result !== 2 || ai.side() === me) return;
+  const L = LEVELS[level], side = ai.side();
+  thinking = true;
+  status('AI 正在思考…');
+  refresh();
+  const r = await run(L.sims, L.ms);
+  thinking = false;
+  progress(0);
+  if (!r) return refresh();
+  showOdds(r.q, side);
+  apply(choose(r, L.loose), true);
+  drawMoves(); store(); refresh();
+}
+
+function tap(sq) {
+  if (!ready || thinking || result !== 2 || ai.side() !== me || task) return;
+  const move = selected * 90 + sq;
+  if (selected >= 0 && legal.includes(move)) {
+    selected = -1; tip = null;
+    apply(move, true);
+    drawMoves(); store(); refresh();
+    think().catch(fail);
+  } else {
+    selected = cells[sq] * me > 0 && sq !== selected ? sq : -1;
+    refresh();
+  }
+}
+
+/* ---------- 操作 ---------- */
+let chain = Promise.resolve();
+const act = f => () => { chain = chain.then(f).catch(fail); };
+function fail(e) { console.error(e); thinking = false; status(`出错了：${e.message}。请刷新页面重试`); }
+
+$('undo').onclick = act(async () => {
+  await stop();
+  const h = [...history];
+  do h.pop(); while (h.length && (h.length % 2 === 0 ? 1 : -1) !== me);
+  rebuild(h);
+  think().catch(fail);
+});
+$('hint').onclick = act(async () => {
+  if ($('hint').disabled || task) return;
+  thinking = true;
+  status('正在想一步好棋…');
+  refresh();
+  const side = ai.side(), weak = !LEVELS[level].tactics;
+  if (weak) useTactics(true);                                  // 提示总是用完整实力
+  const r = await run(Math.max(200, LEVELS[level].sims), 8000);
+  if (weak) useTactics(false);
+  thinking = false;
+  progress(0);
+  if (!r) return refresh();
+  tip = r.moves[r.counts.indexOf(Math.max(...r.counts))];
+  selected = -1;
+  showOdds(r.q, side);
+  refresh();
+  status(`建议：${describe(tip, cells)}`);
+});
+$('new').onclick = act(async () => {
+  await stop();
+  me = wantRed ? 1 : -1;
+  showOdds(0, 1);
+  rebuild([]);
+  think().catch(fail);
+});
+
+const seg = (id, items, value, pick) => {
+  $(id).innerHTML = items.map((t, i) => `<label><input type="radio" name="${id}" id="${id}${i}" value="${i}" ${i === value ? 'checked' : ''}>${t}</label>`).join('');
+  $(id).onchange = e => pick(+e.target.value);
+};
+seg('level', LEVELS.map(l => l.name), level, i => {
+  level = i; store();
+  if (!ready) return;
+  act(async () => {
+    await stop();
+    ai.setup(LEVELS[level].tactics);
+    rebuild([...history]);
+    think().catch(fail);
+  })();
+});
+seg('side', ['红（先走）', '黑（后走）'], wantRed ? 0 : 1, i => { wantRed = i === 0; store(); });
+
+board.addEventListener('click', e => {
+  const b = board.getBoundingClientRect();
+  const c = Math.round(((e.clientX - b.left) / b.width * 900 - 50) / 100), r = Math.round(((e.clientY - b.top) / b.height * 1000 - 50) / 100);
+  cursor = -1;
+  if (r >= 0 && r < 10 && c >= 0 && c < 9) tap(view(r * 9 + c));
+});
+board.addEventListener('keydown', e => {
+  const d = { ArrowUp: -9, ArrowDown: 9, ArrowLeft: -1, ArrowRight: 1 }[e.key];
+  if (d) {
+    e.preventDefault();
+    const v = cursor < 0 ? 85 : view(cursor), n = v + d;
+    if (n >= 0 && n < 90 && (Math.abs(d) === 9 || Math.floor(n / 9) === Math.floor(v / 9))) cursor = view(n);
+    else if (cursor < 0) cursor = view(v);
+    drawMarks();
+  } else if ((e.key === 'Enter' || e.key === ' ') && cursor >= 0) { e.preventDefault(); tap(cursor); }
+});
+
+/* ---------- 启动 ---------- */
+{
+  const B = [1, 2, 3, 4, 5, 4, 3, 2, 1], s = Array(90).fill(0);
+  B.forEach((p, c) => { s[c] = p; s[81 + c] = -p; });
+  for (const q of [19, 25]) { s[q] = 6; s[89 - q] = -6; }
+  for (let c = 0; c < 9; c += 2) { s[27 + c] = 7; s[54 + c] = -7; }
+  cells = s;
+  drawGrid(); drawPieces();
+}
+(async () => {
+  const a = new AI();
+  await a.load(p => { progress(p); status(p < 1 ? `正在加载 AI… ${Math.round(p * 100)}%` : '正在准备 AI…'); });
+  ai = a;
+  ai.setup(LEVELS[level].tactics);
+  ready = true;
+  progress(0);
+  rebuild(Array.isArray(saved.history) ? saved.history : []);
+  await think();
+})().catch(fail);
+</script>
+</body>
+</html>
