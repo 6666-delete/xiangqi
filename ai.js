@@ -28,51 +28,66 @@ const pause = () => new Promise(done => {
 
 const wait = ms => new Promise(done => setTimeout(done, ms));
 
-/** 下载一个文件。网络断开或 15 秒没有新数据就重来，最多 12 次 */
-async function download(url, { valid = () => true, onBytes = () => {} } = {}) {
-  for (let tries = 1; ; tries++) {
-    const stop = new AbortController();
-    let got = 0, timer;
-    const alive = () => { clearTimeout(timer); timer = setTimeout(() => stop.abort(), 15000); };
-    try {
-      alive();
-      // 重试时绕过浏览器缓存，以免反复拿到损坏的内容
-      const res = await fetch(url, { signal: stop.signal, cache: tries > 1 ? 'reload' : 'default' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const parts = [];
-      if (res.body) {
-        const reader = res.body.getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          alive();
-          parts.push(value);
-          got += value.length;
-          onBytes(value.length);
-        }
-      } else parts.push(new Uint8Array(await res.arrayBuffer()));
-      const out = new Uint8Array(await new Blob(parts).arrayBuffer());
-      if (!valid(out)) throw new Error('内容不完整');
-      return out;
-    } catch (e) {
-      onBytes(-got);
-      if (tries >= 12) throw new Error(`网络不稳定，${url.split('?')[0]} 没有下载成功`);
-      await wait(Math.min(5000, 400 * tries));
-    } finally { clearTimeout(timer); }
+// 放在 GitHub Pages 上时，同一份文件也能从 jsDelivr 的几个节点取到。国内各地快慢不同，同时用，谁快谁多下
+const HOME = new URL('.', location.href).href;
+const MIRRORS = location.hostname.endsWith('.github.io')
+  ? ['fastly', 'gcore', 'cdn'].map(n =>
+    `https://${n}.jsdelivr.net/gh/${location.hostname.split('.')[0]}/${location.pathname.split('/')[1]}@main/`)
+  : [];
+
+/** 下载一次。12 秒没有新数据、内容不对或被取消都算失败 */
+async function fetchOnce(url, { valid = () => true, onBytes = () => {}, signal, fresh = false } = {}) {
+  const stop = new AbortController(), abort = () => stop.abort();
+  let timer, got = 0;
+  const alive = () => { clearTimeout(timer); timer = setTimeout(abort, 12000); };
+  if (signal?.aborted) abort();
+  signal?.addEventListener('abort', abort);
+  try {
+    alive();
+    const res = await fetch(url, { signal: stop.signal, cache: fresh ? 'reload' : 'default' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const parts = [];
+    if (res.body) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        alive();
+        parts.push(value);
+        onBytes(got += value.length);
+      }
+    } else parts.push(new Uint8Array(await res.arrayBuffer()));
+    const out = new Uint8Array(await new Blob(parts).arrayBuffer());
+    if (!valid(out)) throw new Error('内容不完整');
+    return out;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
-/** 加载脚本，失败时重试 */
-async function script(src) {
-  for (let tries = 1; ; tries++) {
-    const el = document.createElement('script');
-    el.src = tries > 1 ? `${src}?t=${tries}` : src;
-    const ok = await new Promise(done => { el.onload = () => done(true); el.onerror = () => done(false); document.head.append(el); });
-    if (ok) return;
-    el.remove();
-    if (tries >= 8) throw new Error(`网络不稳定，${src} 没有下载成功`);
-    await wait(500 * tries);
-  }
+/** 下载一个文件，失败自动重试。给了 mirrors 时，2.5 秒还没下完就再从下一个节点同时下，取最先完成的 */
+async function download(path, mirrors = []) {
+  const stop = new AbortController(), bases = [HOME, ...mirrors];
+  const from = async (base, k) => {
+    await wait(2500 * k);
+    for (let tries = 0; ; tries++) {
+      try { return await fetchOnce(base + path, { signal: stop.signal, fresh: tries > 0 }); } catch (e) {
+        if (stop.signal.aborted || tries >= 11) throw e;
+        await wait(Math.min(5000, 400 * (tries + 1)));
+      }
+    }
+  };
+  try { return await Promise.any(bases.map(from)); } catch { throw new Error(`网络不稳定，${path} 没有下载成功`); } finally { stop.abort(); }
+}
+
+const parseJSON = bytes => JSON.parse(new TextDecoder().decode(bytes));
+const blobURL = (bytes, type) => URL.createObjectURL(new Blob([bytes], { type }));
+
+async function script(path) {
+  const el = document.createElement('script');
+  el.src = blobURL(await download(path, MIRRORS), 'text/javascript');
+  await new Promise((ok, no) => { el.onload = ok; el.onerror = () => no(new Error(`${path} 无法运行`)); document.head.append(el); });
 }
 
 /** 把下好的模型小块存在浏览器里，刷新或下次打开不必重下。浏览器不支持时什么都不存 */
@@ -100,23 +115,58 @@ function checksum(bytes) {                                    // FNV-1a，与 ex
 }
 
 async function downloadModel(info, onProgress) {
-  const store = await openStore(), out = new Uint8Array(info.bytes);
-  let got = 0, next = 0;
-  const onBytes = n => { got += n; onProgress(Math.min(1, got / info.bytes)); };
-  const worker = async () => {
-    while (next < info.sums.length) {
-      const i = next++, key = `${info.version}-${i}`, size = Math.min(info.chunk, info.bytes - i * info.chunk);
-      const valid = b => b.length === size && checksum(b) === info.sums[i];
-      let part = await store.get(key);
-      if (part && valid(part)) onBytes(size);
-      else {
-        part = await download(`model/${String(i).padStart(2, '0')}.bin?v=${info.version}`, { valid, onBytes });
-        store.put(key, part);
+  const store = await openStore(), out = new Uint8Array(info.bytes), n = info.sums.length;
+  const size = i => Math.min(info.chunk, info.bytes - i * info.chunk);
+  const valid = i => b => b.length === size(i) && checksum(b) === info.sums[i];
+  const seen = new Array(n).fill(0), copies = new Array(n).fill(0), stops = seen.map(() => new AbortController());
+  const have = new Set();
+  let todo = [], active = Date.now();
+  const progress = (i, bytes) => {
+    active = Date.now();
+    seen[i] = Math.max(seen[i], Math.min(bytes, size(i)));
+    onProgress(seen.reduce((a, b) => a + b, 0) / info.bytes);
+  };
+  const accept = (i, part) => { have.add(i); out.set(part, i * info.chunk); progress(i, size(i)); };
+
+  for (let i = 0; i < n; i++) {
+    const part = await store.get(`${info.version}-${i}`);
+    if (part && valid(i)(part)) accept(i, part); else todo.push(i);
+  }
+
+  // 每个节点两条线路，从同一份清单领任务，快的节点自然领得多
+  const worker = async (base, mirror) => {
+    for (let fails = 0; have.size < n;) {
+      if (Date.now() - active > 90000) throw new Error('网络不稳定，模型没有下载成功');
+      let i = todo.shift();
+      // 清单领完后，帮忙重下别人还没下完的，免得最后被一条慢线路拖住
+      if (i === undefined) i = copies.findIndex((c, k) => c === 1 && !have.has(k));
+      if (i < 0) { await wait(100); continue; }
+      copies[i]++;
+      try {
+        const part = await fetchOnce(`${base}model/${String(i).padStart(2, '0')}.bin?v=${info.version}`,
+          { valid: valid(i), onBytes: b => progress(i, b), signal: stops[i].signal, fresh: fails > 0 });
+        fails = 0;
+        if (have.has(i)) continue;
+        accept(i, part);
+        stops[i].abort();
+        store.put(`${info.version}-${i}`, part);
+      } catch (e) {
+        if (have.has(i)) continue;
+        if (--copies[i] === 0) todo.unshift(i);
+        if (mirror && ++fails >= 3) return;                   // 这个节点不好用，不再用它
+        if (!mirror) fails++;
+        await wait(Math.min(5000, 400 * fails));
       }
-      out.set(part, i * info.chunk);
     }
   };
-  await Promise.all([worker(), worker(), worker(), worker()]);
+  // 节点上的缓存可能还是旧版模型，版本一致才用
+  const mirror = async base => {
+    try { if (parseJSON(await fetchOnce(`${base}model.json`)).version !== info.version) return; } catch { return; }
+    await Promise.all([worker(base, true), worker(base, true)]);
+  };
+  if (todo.length) MIRRORS.forEach(mirror);
+  const own = MIRRORS.length ? 2 : 4;
+  await Promise.all(Array.from({ length: own }, () => worker(HOME, false)));
   store.prune(info.version);
   return out.buffer;
 }
@@ -137,7 +187,7 @@ function unpack(buf, shapes) {
 
 class Net {
   async load(onProgress) {
-    const info = JSON.parse(new TextDecoder().decode(await download('model.json')));
+    const info = parseJSON(await download('model.json'));
     const [raw] = await Promise.all([
       downloadModel(info, onProgress),
       script('lib/tf.min.js').then(() => script('lib/tf-backend-wasm.min.js')),
@@ -148,9 +198,9 @@ class Net {
       if (best && best.ms < 150) break;                      // 显卡已经够快，不必再试 CPU
       try {
         if (name === 'wasm') {
-          const f = 'tfjs-backend-wasm', simd = await download(`lib/${f}-simd.wasm`);
+          const f = 'tfjs-backend-wasm', simd = await download(`lib/${f}-simd.wasm`, MIRRORS);
           tf.wasm.setWasmPaths({
-            [`${f}-simd.wasm`]: URL.createObjectURL(new Blob([simd], { type: 'application/wasm' })),
+            [`${f}-simd.wasm`]: blobURL(simd, 'application/wasm'),
             [`${f}.wasm`]: `lib/${f}.wasm`, [`${f}-threaded-simd.wasm`]: `lib/${f}-simd.wasm`,
           });
         }
@@ -207,7 +257,9 @@ export class AI {
   /** onProgress(0..1)；返回实际使用的计算方式 */
   async load(onProgress) {
     const stub = { fd_close: () => 0, fd_seek: () => 0, fd_write: () => 0 };
-    const bytes = await download('engine.wasm');
+    this.net = new Net();
+    const [bytes, backend] = await Promise.all([download('engine.wasm'), this.net.load(onProgress)]);
+    this.backend = backend;
     const { instance } = await WebAssembly.instantiate(bytes, { wasi_snapshot_preview1: stub });
     this.c = instance.exports;
     this.c._initialize();
@@ -220,8 +272,6 @@ export class AI {
     this.pMoves = this.c.malloc(512);
     this.pCount = this.c.malloc(512);
     this.pQ = this.c.malloc(8);
-    this.net = new Net();
-    this.backend = await this.net.load(onProgress);
     this.setup(true);
     return this.backend;
   }

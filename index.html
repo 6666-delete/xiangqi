@@ -67,6 +67,10 @@ main{max-width:1080px;margin:0 auto;padding:16px;display:grid;gap:16px 32px;grid
     </div>
     <fieldset><legend>难度（随时可换）</legend><div class="seg" id="level"></div></fieldset>
     <fieldset><legend>下一局我执</legend><div class="seg" id="side"></div></fieldset>
+    <fieldset><legend>声音</legend><div class="seg" id="sound">
+      <label><input type="checkbox" id="music">音乐</label>
+      <label><input type="checkbox" id="effects">音效</label>
+    </div></fieldset>
     <button id="new" disabled>新开一局</button>
     <div id="moves" tabindex="0" aria-label="棋谱"></div>
     <small>AI 在你的设备上运行，棋局不会上传。</small>
@@ -76,6 +80,7 @@ main{max-width:1080px;margin:0 auto;padding:16px;display:grid;gap:16px 32px;grid
 <script type="module">
 import { AI } from './ai.js';
 import { GLYPHS } from './glyphs.js';
+import { Sound } from './sound.js';
 
 // sims 搜索次数，ms 最长思考时间，tactics 是否打开战术眼，loose 越大越随意
 const LEVELS = [
@@ -93,6 +98,7 @@ let saved = {};
 try { saved = JSON.parse(localStorage.getItem(KEY)) || {}; } catch {}
 let level = LEVELS[saved.level] ? saved.level : 1;
 let wantRed = saved.wantRed ?? true;       // 下一局执红
+const sound = new Sound(saved);
 let me = saved.me === -1 ? -1 : 1;         // 本局我方：1 红 -1 黑
 let history = [];                          // 走法编号
 let names = [];                            // 中文着法
@@ -212,7 +218,7 @@ function drawMoves() {
 
 /* ---------- 对局流程 ---------- */
 function store() {
-  try { localStorage.setItem(KEY, JSON.stringify({ level, wantRed, me, history })); } catch {}
+  try { localStorage.setItem(KEY, JSON.stringify({ level, wantRed, me, history, music: sound.music, effects: sound.effects })); } catch {}
 }
 function status(text, end = false) { $('status').textContent = text; $('status').className = end ? 'end' : ''; }
 /** 换引擎设置后，把已走的棋重放进去 */
@@ -241,7 +247,12 @@ function apply(move, animate) {
   names.push(describe(move, cells));
   history.push(move);
   result = ai.play(move);
-  if (animate) slide(Math.floor(move / 90), move % 90);
+  if (animate) {
+    slide(Math.floor(move / 90), move % 90);
+    sound.play(cells[move % 90] ? 'capture' : 'move', .12);
+    if (ai.inCheck()) sound.play('check', .3);
+    if (result !== 2) sound.finish(result === 0 ? 'draw' : result === me ? 'win' : 'lose', 1.1);
+  }
   cells = ai.board();
   legal = ai.legal();
 }
@@ -360,6 +371,10 @@ seg('level', LEVELS.map(l => l.name), level, i => {
   })();
 });
 seg('side', ['红（先走）', '黑（后走）'], wantRed ? 0 : 1, i => { wantRed = i === 0; store(); });
+for (const kind of ['music', 'effects']) {
+  $(kind).checked = sound[kind];
+  $(kind).onchange = e => { sound.set(kind, e.target.checked); store(); if (kind === 'effects') sound.play('move'); };
+}
 
 board.addEventListener('click', e => {
   const b = board.getBoundingClientRect();
@@ -389,7 +404,7 @@ board.addEventListener('keydown', e => {
 }
 (async () => {
   const a = new AI();
-  await a.load(p => { progress(p); status(p < 1 ? `正在加载 AI… ${Math.round(p * 100)}%` : '正在准备 AI…'); });
+  await a.load(p => { progress(p); status(p < 1 ? `正在加载 AI… ${Math.round(p * 100)}%（首次约 6 MB，之后很快）` : '正在准备 AI…'); });
   ai = a;
   ai.setup(LEVELS[level].tactics);
   ready = true;
