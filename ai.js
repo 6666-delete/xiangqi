@@ -145,7 +145,7 @@ async function downloadModel(info, onProgress) {
       if (i < 0) { await wait(100); continue; }
       copies[i]++;
       try {
-        const part = await fetchOnce(`${base}model/${String(i).padStart(2, '0')}.bin?v=${info.version}`,
+        const part = await fetchOnce(`${base}model/${info.version}_${String(i).padStart(2, '0')}.bin`,
           { valid: valid(i), onBytes: b => progress(i, b), signal: stops[i].signal, fresh: fails > 0 });
         fails = 0;
         if (have.has(i)) continue;
@@ -240,6 +240,11 @@ class Net {
 
   build(info, data) {
     this.blocks = info.blocks;
+    this.v2 = info.arch === 'v2';
+    this.moves?.dispose();
+    const order = new Int32Array(N_MOVES);      // 走法编号 -> 起点*90+终点
+    moveTable().forEach((id, move) => { if (id >= 0) order[id] = move; });
+    this.moves = tf.tensor1d(order, 'int32');
     this.w = info.shapes.map((shape, i) => tf.tensor(data[i], shape));
   }
 
@@ -251,7 +256,13 @@ class Net {
       const dense = x => tf.add(tf.matMul(x, w[i++]), w[i++]);
       let x = tf.relu(conv(tf.tensor4d(planes, [BATCH, 10, 9, PLANES])));
       for (let b = 0; b < this.blocks; b++) x = tf.relu(tf.add(x, conv(tf.relu(conv(x)))));
-      const pol = dense(tf.relu(conv(x)).reshape([BATCH, -1]));
+      let pol;
+      if (this.v2) {                            // 给“起点”和“终点”配对打分
+        const flat = x.reshape([BATCH * 90, -1]), side = () => dense(flat).reshape([BATCH, 90, -1]);
+        const from = side(), to = side();
+        const score = tf.div(tf.matMul(from, to, false, true), Math.sqrt(from.shape[2]));
+        pol = tf.add(tf.gather(score.reshape([BATCH, 8100]), this.moves, 1), w[i++]);
+      } else pol = dense(tf.relu(conv(x)).reshape([BATCH, -1]));
       const val = tf.tanh(dense(tf.relu(dense(tf.relu(conv(x)).reshape([BATCH, -1])))));
       return [pol, val];
     });
