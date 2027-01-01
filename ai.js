@@ -145,7 +145,7 @@ async function downloadModel(info, onProgress) {
       if (i < 0) { await wait(100); continue; }
       copies[i]++;
       try {
-        const part = await fetchOnce(`${base}${String(i).padStart(2, '0')}.bin?v=${info.version}`,
+        const part = await fetchOnce(`${base}model/${String(i).padStart(2, '0')}.bin?v=${info.version}`,
           { valid: valid(i), onBytes: b => progress(i, b), signal: stops[i].signal, fresh: fails > 0 });
         fails = 0;
         if (have.has(i)) continue;
