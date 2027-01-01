@@ -120,8 +120,10 @@ async function downloadModel(info, onProgress) {
   const valid = i => b => b.length === size(i) && checksum(b) === info.sums[i];
   const seen = new Array(n).fill(0), copies = new Array(n).fill(0), stops = seen.map(() => new AbortController());
   const have = new Set();
-  let todo = [], active = Date.now();
+  let bad = 0;                                               // 网站自己的文件完整下载了，但内容对不上
+  let todo = [], active = Date.now(), failed = false;
   const progress = (i, bytes) => {
+    if (failed) return;                                      // 已经报错，别让进度文字盖住错误提示
     active = Date.now();
     seen[i] = Math.max(seen[i], Math.min(bytes, size(i)));
     onProgress(seen.reduce((a, b) => a + b, 0) / info.bytes);
@@ -135,7 +137,7 @@ async function downloadModel(info, onProgress) {
 
   // 每个节点两条线路，从同一份清单领任务，快的节点自然领得多
   const worker = async (base, mirror) => {
-    for (let fails = 0; have.size < n;) {
+    for (let fails = 0; have.size < n && !failed;) {
       if (Date.now() - active > 90000) throw new Error('网络不稳定，模型没有下载成功');
       let i = todo.shift();
       // 清单领完后，帮忙重下别人还没下完的，免得最后被一条慢线路拖住
@@ -143,7 +145,7 @@ async function downloadModel(info, onProgress) {
       if (i < 0) { await wait(100); continue; }
       copies[i]++;
       try {
-        const part = await fetchOnce(`${base}model/${String(i).padStart(2, '0')}.bin?v=${info.version}`,
+        const part = await fetchOnce(`${base}${String(i).padStart(2, '0')}.bin?v=${info.version}`,
           { valid: valid(i), onBytes: b => progress(i, b), signal: stops[i].signal, fresh: fails > 0 });
         fails = 0;
         if (have.has(i)) continue;
@@ -154,7 +156,10 @@ async function downloadModel(info, onProgress) {
         if (have.has(i)) continue;
         if (--copies[i] === 0) todo.unshift(i);
         if (mirror && ++fails >= 3) return;                   // 这个节点不好用，不再用它
-        if (!mirror) fails++;
+        if (!mirror) {
+          fails++;
+          if (e.message === '内容不完整' && ++bad >= 10) throw new Error('网站上的模型文件和 model.json 不配套，需要网站作者重新上传');
+        }
         await wait(Math.min(5000, 400 * fails));
       }
     }
@@ -166,7 +171,11 @@ async function downloadModel(info, onProgress) {
   };
   if (todo.length) MIRRORS.forEach(mirror);
   const own = MIRRORS.length ? 2 : 4;
-  await Promise.all(Array.from({ length: own }, () => worker(HOME, false)));
+  try { await Promise.all(Array.from({ length: own }, () => worker(HOME, false))); } catch (e) {
+    failed = true;
+    stops.forEach(x => x.abort());
+    throw e;
+  }
   store.prune(info.version);
   return out.buffer;
 }
