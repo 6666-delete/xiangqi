@@ -57,7 +57,8 @@ main{max-width:1080px;margin:0 auto;padding:16px;display:grid;gap:16px 32px;grid
     #replay:not([hidden])~#moves{cursor:pointer}
     #save.ask{background:var(--gold);color:#35090e;font-weight:600}
     .two{display:grid;grid-template-columns:1fr 1fr}
-    #replay{display:grid;gap:12px}
+    #replay,#watch{display:grid;gap:12px}
+    #watch .ask{background:var(--gold);color:#35090e;font-weight:600}
     #replay h2{margin:0;font-size:18px;font-weight:600}
     #replay .row button{padding:0 6px}#play{flex:1.6!important;background:var(--gold);color:#35090e;font-weight:600}
     #at{width:100%;height:32px;margin:0;accent-color:var(--gold)}
@@ -93,6 +94,14 @@ main{max-width:1080px;margin:0 auto;padding:16px;display:grid;gap:16px 32px;grid
       <fieldset><legend>演示速度</legend><div class="seg" id="speed"></div></fieldset>
       <div class="row"><button id="flip">翻转棋盘</button><button id="other">换一局</button><button id="leave">退出演示</button></div>
     </div>
+    <div id="watch" hidden>
+      <fieldset><legend>红方 AI</legend><div class="seg" id="wred"></div></fieldset>
+      <fieldset><legend>黑方 AI</legend><div class="seg" id="wblack"></div></fieldset>
+      <div class="row two">
+        <button id="wpause">暂停</button><button id="wnew">重新开局</button><button id="wflip">翻转棋盘</button><button id="wsave">保存棋谱</button>
+      </div>
+      <button id="wleave">退出观战</button>
+    </div>
     <fieldset data-live><legend>难度（随时可换）</legend><div class="seg" id="level"></div></fieldset>
     <fieldset data-live><legend>下一局我执</legend><div class="seg" id="side"></div></fieldset>
     <fieldset><legend>声音</legend><div class="seg" id="sound">
@@ -100,6 +109,7 @@ main{max-width:1080px;margin:0 auto;padding:16px;display:grid;gap:16px 32px;grid
       <label><input type="checkbox" id="effects">音效</label>
     </div></fieldset>
     <button id="new" data-live disabled>新开一局</button>
+    <button id="watchGo" data-live disabled>观看 AI 对战</button>
     <div id="moves" tabindex="0" aria-label="棋谱"></div>
     <small>AI 在你的设备上运行，棋局不会上传。<br>音乐：古琴曲<a href="https://commons.wikimedia.org/wiki/File:Pingsha_Luoyan.ogg" target="_blank" rel="noopener">《平沙落雁》</a>，Charlie Huang 演奏，<a href="https://creativecommons.org/licenses/by/2.5/deed.zh-hans" target="_blank" rel="noopener">CC BY 2.5</a>，经降噪和压缩。</small>
   </section>
@@ -141,7 +151,8 @@ let names = [];                            // 中文着法
 let ai = null, ready = false, result = 2, cells = [], legal = [];
 let selected = -1, cursor = -1, tip = null, gen = 0, task = null, thinking = false;
 let gameId = saved.gameId ?? Date.now(), savedPly = saved.savedPly ?? -1;   // 本局编号；存过的棋谱有多少步
-let replay = null;                         // 正在演示的棋谱，见“棋谱演示”
+let replay = null;                         // 正在演示的棋谱，见“棋谱演示”；观战时也用它记住自己那盘
+let odds = 50;                             // 红方胜率，百分数
 
 /* ---------- 棋盘绘制 ---------- */
 // 引擎中红方在 0-4 行；我执红时旋转 180 度，让自己始终在下方
@@ -248,12 +259,12 @@ function describe(move, b) {
 }
 
 function drawMoves() {
-  const all = replay ? replay.names : names, now = replay ? history.length - 1 : -1;
+  const all = replay?.names || names, now = replay?.names ? history.length - 1 : -1;
   const cell = i => i === now ? `<b>${all[i]}</b>` : all[i] || '';
   let h = '';
   for (let i = 0; i < all.length; i += 2) h += `<span>${i / 2 + 1}.</span><div data-i="${i + 1}">${cell(i)}</div><div data-i="${i + 2}">${cell(i + 1)}</div>`;
   const box = $('moves'), b = (box.innerHTML = h, box.querySelector('b'));
-  box.scrollTop = !replay ? 1e6 : b ? b.offsetTop - box.offsetTop - 80 : 0;
+  box.scrollTop = !replay?.names ? 1e6 : b ? b.offsetTop - box.offsetTop - 80 : 0;
 }
 
 /* ---------- 对局流程 ---------- */
@@ -266,25 +277,25 @@ function status(text, end = false) { $('status').textContent = text; $('status')
 function useTactics(on) { ai.setup(on); ai.reset(); history.forEach(m => ai.play(m)); }
 const progress = p => { $('prog').firstElementChild.style.width = `${p * 100}%`; };
 
+const why = () => result === 0 ? '同一局面重复或久未吃子' : legal.length ? '对方长将判负' : ai.inCheck() ? '将死' : '困毙';
 function refresh() {
   $('undo').disabled = !ready || !history.some((_, i) => (i % 2 === 0 ? 1 : -1) === me);
   $('hint').disabled = !ready || result !== 2 || thinking || ai.side() !== me;
-  $('new').disabled = $('library').disabled = !ready;
+  $('new').disabled = $('library').disabled = $('watchGo').disabled = !ready;
   const stored = savedPly === history.length;
   $('save').disabled = !ready || !history.length || stored;
   $('save').textContent = stored && history.length ? '已保存' : '保存棋谱';
   $('save').className = result !== 2 && !stored ? 'ask' : '';  // 终局时提醒可以保存
   drawMarks();
-  if (replay) return showReplay();
+  if (replay) return replay.watch ? showWatch() : showReplay();
   if (!ready || thinking) return;
   if (result !== 2) {
-    const why = result === 0 ? '同一局面重复或久未吃子' : legal.length ? '对方长将判负' : ai.inCheck() ? '将死' : '困毙';
-    status(result === 0 ? `和棋（${why}）` : `${result === me ? '你赢了' : 'AI 赢了'}（${why}）`, true);
+    status(result === 0 ? `和棋（${why()}）` : `${result === me ? '你赢了' : 'AI 赢了'}（${why()}）`, true);
   } else if (ai.side() === me) status(ai.inCheck() ? '将军！轮到你走' : `轮到你走（${me === 1 ? '红' : '黑'}方）`);
 }
 
 function showOdds(q, side) {                                  // q：side 一方视角的价值 -1..1
-  const p = Math.round(50 + 50 * q * side);
+  const p = odds = Math.round(50 + 50 * q * side);
   $('red').style.width = `${Math.max(0, Math.min(100, p))}%`;
   $('red').textContent = `红方 ${p}%`;
 }
@@ -493,7 +504,7 @@ let speed = 1;
 async function pauseLive() {
   await stop();
   thinking = false;
-  if (!replay) replay = { live: { me, history: [...history] } };
+  if (!replay) replay = { live: { me, history: [...history], odds } };
   clearTimeout(replay.timer);
   replay.timer = null;
 }
@@ -502,7 +513,8 @@ function resumeLive() {
   clearTimeout(replay.timer);
   replay = null;
   me = live.me;
-  $('replay').hidden = true;
+  $('replay').hidden = $('watch').hidden = true;
+  showOdds(live.odds / 50 - 1, 1);
   document.querySelectorAll('[data-live]').forEach(x => { x.hidden = false; });
   rebuild(live.history);
   think().catch(fail);
@@ -576,10 +588,83 @@ $('next').onclick = jump(i => i + 1);
 $('last').onclick = jump(() => 1e9);
 $('at').oninput = e => { const i = +e.target.value; jump(() => i)(); };
 $('play').onclick = () => play(!replay.timer);
-$('flip').onclick = () => { me = -me; drawGrid(); drawPieces(); drawMarks(); };
+$('flip').onclick = $('wflip').onclick = () => { me = -me; drawGrid(); drawPieces(); drawMarks(); };
 $('other').onclick = () => { play(false); openLibrary(); };
 $('leave').onclick = act(async () => resumeLive());
-$('moves').onclick = e => { const i = +e.target.closest('[data-i]')?.dataset.i; if (replay && i && i <= replay.moves.length) jump(() => i)(); };
+$('moves').onclick = e => { const i = +e.target.closest('[data-i]')?.dataset.i; if (replay?.names && i && i <= replay.moves.length) jump(() => i)(); };
+
+/* ---------- 观看 AI 对战 ---------- */
+// replay.watch = { paused, id: 棋谱编号, saved: 存过多少步 }
+const fighters = { 1: 2, '-1': 3 };                            // 红黑双方的难度
+const fighter = side => `${side === 1 ? '红' : '黑'}方（${LEVELS[fighters[side]].name}）`;
+
+function showWatch() {
+  const { paused, saved: n } = replay.watch, over = result !== 2;
+  $('wpause').textContent = paused ? '继续' : '暂停';
+  $('wpause').disabled = over;
+  $('wpause').className = paused && !over ? 'ask' : '';
+  $('wnew').className = over ? 'ask' : '';
+  $('wsave').disabled = !history.length || n === history.length;
+  $('wsave').textContent = history.length && n === history.length ? '已保存' : '保存棋谱';
+  if (over) status(result === 0 ? `和棋（${why()}）` : `${fighter(result)}获胜（${why()}）`, true);
+  else status(paused ? `已暂停，轮到${fighter(ai.side())}` : `${fighter(ai.side())}正在思考…`);
+}
+
+async function fight() {
+  const id = gen;
+  while (gen === id && result === 2 && !replay.watch.paused) {
+    const side = ai.side(), L = LEVELS[fighters[side]], t = performance.now();
+    useTactics(L.tactics);                                     // 每步重新搜索，双方互不借用对方想过的内容
+    refresh();
+    const r = await run(L.sims, L.ms);
+    if (!r) return;
+    progress(0);
+    await new Promise(done => setTimeout(done, Math.max(0, 1200 - (performance.now() - t))));   // 太快会看不清
+    if (gen !== id) return;
+    showOdds(r.q, side);
+    apply(choose(r, L.loose), true);
+    drawMoves(); refresh();
+  }
+}
+/** 先停下当前的思考，改完设置再继续 */
+const rewatch = f => act(async () => {
+  await stop();
+  progress(0);
+  f?.();
+  refresh();
+  fight().catch(fail);
+});
+function newFight() {
+  replay.watch = { paused: false, id: Date.now(), saved: -1 };
+  showOdds(0, 1);
+  rebuild([]);
+}
+$('watchGo').onclick = act(async () => {
+  if (replay) return;
+  await pauseLive();
+  me = 1;
+  document.querySelectorAll('[data-live]').forEach(x => { x.hidden = !x.classList.contains('bar'); });
+  $('watch').hidden = false;
+  newFight();
+  fight().catch(fail);
+});
+$('wpause').onclick = rewatch(() => { replay.watch.paused = !replay.watch.paused; });
+$('wnew').onclick = rewatch(newFight);
+$('wsave').onclick = () => {
+  const w = replay.watch, name = side => `AI（${LEVELS[fighters[side]].name}）`;
+  if (!saveGame({ id: w.id, date: today(), red: name(1), black: name(-1), me: 1, result, moves: [...history] })) return status('保存失败：浏览器不允许存储，或空间已满');
+  w.saved = history.length;
+  refresh();
+};
+$('wleave').onclick = act(async () => {
+  if (!replay?.watch) return;
+  await stop();
+  progress(0);
+  ai.setup(LEVELS[level].tactics);
+  resumeLive();
+});
+for (const [id, side] of [['wred', 1], ['wblack', -1]])
+  seg(id, LEVELS.map(l => l.name), fighters[side], i => rewatch(() => { fighters[side] = i; })());
 
 board.addEventListener('click', e => {
   const b = board.getBoundingClientRect();
@@ -609,7 +694,7 @@ board.addEventListener('keydown', e => {
 }
 (async () => {
   const a = new AI();
-  await a.load(p => { progress(p); status(p < 1 ? `正在加载 AI… ${Math.round(p * 100)}%（首次约 6 MB，之后很快）` : '正在准备 AI…'); });
+  await a.load(p => { progress(p); status(p < 1 ? `正在加载 AI… ${Math.round(p * 100)}%（首次约 3 MB，之后很快）` : '正在准备 AI…'); });
   ai = a;
   ai.setup(LEVELS[level].tactics);
   ready = true;
